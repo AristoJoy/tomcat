@@ -26,6 +26,11 @@ import java.lang.annotation.Target;
  * {@link javax.servlet.ServletContainerInitializer}.
  *
  * @since Servlet 3.0
+ *
+ * 该注解用于声明一组应用程序类，这些类将被传递给
+ * {@link javax.servlet.ServletContainerInitializer}。
+ *
+ * @since Servlet 3.0
  */
 @Target(ElementType.TYPE)
 @Retention(RetentionPolicy.RUNTIME)

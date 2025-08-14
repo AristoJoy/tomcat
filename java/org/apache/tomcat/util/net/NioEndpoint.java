@@ -269,34 +269,43 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
     @Override
     public void stopInternal() {
         if (!paused) {
+            // 暂停接受新连接
             pause();
         }
         if (running) {
             running = false;
+            // 关闭acceptor，最多等待10秒
             acceptor.stop(10);
             if (poller != null) {
+                // 关闭poller
                 poller.destroy();
                 poller = null;
             }
             try {
+                // 等待结束
                 if (!getStopLatch().await(selectorTimeout + 100, TimeUnit.MILLISECONDS)) {
                     log.warn(sm.getString("endpoint.nio.stopLatchAwaitFail"));
                 }
             } catch (InterruptedException e) {
                 log.warn(sm.getString("endpoint.nio.stopLatchAwaitInterrupted"), e);
             }
+            // 关闭线程池
             shutdownExecutor();
+            // 清理事件缓存
             if (eventCache != null) {
                 eventCache.clear();
                 eventCache = null;
             }
+            // 清理nioChannel
             if (nioChannels != null) {
                 NioChannel socket;
                 while ((socket = nioChannels.pop()) != null) {
+                    // 释放通道缓存
                     socket.free();
                 }
                 nioChannels = null;
             }
+            // 清理processorCache
             if (processorCache != null) {
                 processorCache.clear();
                 processorCache = null;
@@ -315,15 +324,19 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     new InetSocketAddress(getAddress(),getPortWithOffset()));
         }
         if (running) {
+            // 运行中，先停止
             stop();
         }
         try {
+            // 关闭服务端socket
             doCloseServerSocket();
         } catch (IOException ioe) {
             getLog().warn(sm.getString("endpoint.serverSocket.closeFailed", getName()), ioe);
         }
+        // 销毁SSL
         destroySsl();
         super.unbind();
+        // 回收handler
         if (getHandler() != null ) {
             getHandler().recycle();
         }
@@ -384,10 +397,12 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 channel = nioChannels.pop();
             }
             if (channel == null) {
+                // 创建缓存处理器
                 SocketBufferHandler bufhandler = new SocketBufferHandler(
                         socketProperties.getAppReadBufSize(),
                         socketProperties.getAppWriteBufSize(),
                         socketProperties.getDirectBuffer());
+                // 创建nio通道
                 if (isSSLEnabled()) {
                     channel = new SecureNioChannel(bufhandler, this);
                 } else {
@@ -395,18 +410,23 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 }
             }
             NioSocketWrapper newWrapper = new NioSocketWrapper(channel, this);
+            // 重制通道(可能是重复使用的)
             channel.reset(socket, newWrapper);
+            // 添加到连接中缓存中
             connections.put(socket, newWrapper);
             socketWrapper = newWrapper;
 
             // Set socket properties
             // Disable blocking, polling will be used
+            // 设置连接参数，非阻塞
             socket.configureBlocking(false);
             socketProperties.setProperties(socket.socket());
 
+            // 设置超时时间和最大活跃连接数
             socketWrapper.setReadTimeout(getConnectionTimeout());
             socketWrapper.setWriteTimeout(getConnectionTimeout());
             socketWrapper.setKeepAliveLeft(NioEndpoint.this.getMaxKeepAliveRequests());
+            // 注册到poller中
             poller.register(socketWrapper);
             return true;
         } catch (Throwable t) {
@@ -449,6 +469,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
         SocketChannel result = serverSock.accept();
 
         // Bug does not affect Windows. Skip the check on that platform.
+        // 重复连接bug
         if (!JrePlatform.IS_WINDOWS) {
             SocketAddress currentRemoteAddress = result.getRemoteAddress();
             long currentNanoTime = System.nanoTime();
@@ -566,6 +587,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
         private PollerEvent createPollerEvent(NioSocketWrapper socketWrapper, int interestOps) {
             PollerEvent r = null;
             if (eventCache != null) {
+                // 重用PollerEvent对象
                 r = eventCache.pop();
             }
             if (r == null) {
@@ -590,6 +612,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
             PollerEvent pollerEvent = createPollerEvent(socketWrapper, interestOps);
             addEvent(pollerEvent);
             if (close) {
+                // 处理连接关闭事件
                 processSocket(socketWrapper, SocketEvent.STOP, false);
             }
         }
@@ -611,14 +634,18 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 int interestOps = pe.getInterestOps();
                 if (sc == null) {
                     log.warn(sm.getString("endpoint.nio.nullSocketChannel"));
+                    // 关闭socketWrapper
                     socketWrapper.close();
                 } else if (interestOps == OP_REGISTER) {
+                    // 接收到新的连接，为这个socket注册一个读事件监听
                     try {
+                        // 注意第三个参数就是attachment，下面获取的就是这里添加的
                         sc.register(getSelector(), SelectionKey.OP_READ, socketWrapper);
                     } catch (Exception x) {
                         log.error(sm.getString("endpoint.nio.registerFail"), x);
                     }
                 } else {
+                    // 查找这个socket对应的SelectionKey
                     final SelectionKey key = sc.keyFor(getSelector());
                     if (key == null) {
                         // The key was cancelled (e.g. due to socket closure)
@@ -626,6 +653,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                         // processed. Count down the connections at this point
                         // since it won't have been counted down when the socket
                         // closed.
+                        // key被取消了
                         socketWrapper.close();
                     } else {
                         final NioSocketWrapper attachment = (NioSocketWrapper) key.attachment();
@@ -634,6 +662,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                             try {
                                 int ops = key.interestOps() | interestOps;
                                 attachment.interestOps(ops);
+                                // 设置感兴趣的事件
                                 key.interestOps(ops);
                             } catch (CancelledKeyException ckx) {
                                 cancelledKey(key, socketWrapper);
@@ -644,6 +673,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     }
                 }
                 if (running && eventCache != null) {
+                    // 回收，用于下次重复使用
                     pe.reset();
                     eventCache.push(pe);
                 }
@@ -658,13 +688,16 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
          * @param socketWrapper The socket wrapper
          */
         public void register(final NioSocketWrapper socketWrapper) {
+            // socket设置对读事件感兴趣
             socketWrapper.interestOps(SelectionKey.OP_READ);//this is what OP_REGISTER turns into.
+            // event设置为注册事件，当进行事件处理事，将该socker注册到Selector上
             PollerEvent pollerEvent = createPollerEvent(socketWrapper, OP_REGISTER);
             addEvent(pollerEvent);
         }
 
         public void cancelledKey(SelectionKey sk, SocketWrapperBase<NioChannel> socketWrapper) {
             if (JreCompat.isJre11Available() && socketWrapper != null) {
+                // java 11 直接关闭即可
                 socketWrapper.close();
             } else {
                 try {
@@ -672,7 +705,9 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     // poller select and the socket channel close which would cancel the key
                     // This workaround is not needed on Java 11+
                     if (sk != null) {
+                        // 将key上的attachment置空（取消引用）
                         sk.attach(null);
+                        // 如果还然有效，则取消
                         if (sk.isValid()) {
                             sk.cancel();
                         }
@@ -684,6 +719,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     }
                 } finally {
                     if (socketWrapper != null) {
+                        // 关闭
                         socketWrapper.close();
                     }
                 }
@@ -704,20 +740,27 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
                 try {
                     if (!close) {
+                        // 先处理事件
                         hasEvents = events();
                         if (wakeupCounter.getAndSet(-1) > 0) {
                             // If we are here, means we have other stuff to do
                             // Do a non blocking select
+                            // 还有其他事需要去做，不能阻塞
                             keyCount = selector.selectNow();
                         } else {
+                            // 阻塞
                             keyCount = selector.select(selectorTimeout);
                         }
+                        // 设置为0
                         wakeupCounter.set(0);
                     }
+                    // 关闭了
                     if (close) {
+                        // 处理剩余事件
                         events();
                         timeout(0, false);
                         try {
+                            // 关闭选择器
                             selector.close();
                         } catch (IOException ioe) {
                             log.error(sm.getString("endpoint.nio.selectorCloseFail"), ioe);
@@ -726,6 +769,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     }
                     // Either we timed out or we woke up, process events first
                     if (keyCount == 0) {
+                        // 没有连接，处理事件
                         hasEvents = (hasEvents | events());
                     }
                 } catch (Throwable x) {
@@ -734,6 +778,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     continue;
                 }
 
+                // 处理感兴趣的网络事件
                 Iterator<SelectionKey> iterator =
                     keyCount > 0 ? selector.selectedKeys().iterator() : null;
                 // Walk through the collection of ready keys and dispatch
@@ -744,7 +789,9 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     NioSocketWrapper socketWrapper = (NioSocketWrapper) sk.attachment();
                     // Attachment may be null if another thread has called
                     // cancelledKey()
+                    // 如果attachment为空，则说明该socket已被取消
                     if (socketWrapper != null) {
+                        // 处理网络事件
                         processKey(sk, socketWrapper);
                     }
                 }
@@ -752,44 +799,57 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 // Process timeouts
                 timeout(keyCount,hasEvents);
             }
-
+            // 关闭
             getStopLatch().countDown();
         }
 
         protected void processKey(SelectionKey sk, NioSocketWrapper socketWrapper) {
             try {
                 if (close) {
+                    // 关闭了就取消key
                     cancelledKey(sk, socketWrapper);
-                } else if (sk.isValid()) {
+                } else if (sk.isValid()) { // key是有效的
+                    // 可读或者可写
                     if (sk.isReadable() || sk.isWritable()) {
                         if (socketWrapper.getSendfileData() != null) {
+                            // 如果有要发送的数据，send file data
                             processSendfile(sk, socketWrapper, false);
                         } else {
+                            // 以及获取了事件，所以要取消注册，防止其他线程进行处理
                             unreg(sk, socketWrapper, sk.readyOps());
                             boolean closeSocket = false;
                             // Read goes before write
+                            // 可读事件
                             if (sk.isReadable()) {
                                 if (socketWrapper.readOperation != null) {
+                                    // 读操作失败，关闭socket
                                     if (!socketWrapper.readOperation.process()) {
                                         closeSocket = true;
                                     }
                                 } else if (socketWrapper.readBlocking) {
+                                    // 阻塞读
                                     synchronized (socketWrapper.readLock) {
                                         socketWrapper.readBlocking = false;
+                                        // 唤醒读取线程
                                         socketWrapper.readLock.notify();
                                     }
                                 } else if (!processSocket(socketWrapper, SocketEvent.OPEN_READ, true)) {
+                                    // 提交异步任务或处理失败，关闭socket
                                     closeSocket = true;
                                 }
                             }
+                            // 没有关闭连接，并且可写
                             if (!closeSocket && sk.isWritable()) {
+                                // 写操作
                                 if (socketWrapper.writeOperation != null) {
+                                    // 写操作失败
                                     if (!socketWrapper.writeOperation.process()) {
                                         closeSocket = true;
                                     }
                                 } else if (socketWrapper.writeBlocking) {
                                     synchronized (socketWrapper.writeLock) {
                                         socketWrapper.writeBlocking = false;
+                                        // 唤醒写线程
                                         socketWrapper.writeLock.notify();
                                     }
                                 } else if (!processSocket(socketWrapper, SocketEvent.OPEN_WRITE, true)) {
@@ -797,15 +857,18 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                                 }
                             }
                             if (closeSocket) {
+                                // socket关闭了，取消key
                                 cancelledKey(sk, socketWrapper);
                             }
                         }
                     }
                 } else {
                     // Invalid key
+                    // 无效的key，取消key
                     cancelledKey(sk, socketWrapper);
                 }
             } catch (CancelledKeyException ckx) {
+                // key被取消，则取消该key
                 cancelledKey(sk, socketWrapper);
             } catch (Throwable t) {
                 ExceptionUtils.handleThrowable(t);
@@ -817,6 +880,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 boolean calledByProcessor) {
             NioChannel sc = null;
             try {
+                // 以及获取了事件，所以要取消注册，防止其他线程进行处理
                 unreg(sk, socketWrapper, sk.readyOps());
                 SendfileData sd = socketWrapper.getSendfileData();
 
@@ -839,11 +903,14 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
                 // We still have data in the buffer
                 if (sc.getOutboundRemaining() > 0) {
+                    // 清理写缓冲区
                     if (sc.flushOutbound()) {
                         socketWrapper.updateLastWrite();
                     }
                 } else {
+                    // 将数据写到channel 中
                     long written = sd.fchannel.transferTo(sd.pos, sd.length, wc);
+                    // 写入成功
                     if (written > 0) {
                         sd.pos += written;
                         sd.length -= written;
@@ -851,15 +918,18 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     } else {
                         // Unusual not to be able to transfer any bytes
                         // Check the length was set correctly
+                        // 确认长度是否正确
                         if (sd.fchannel.size() <= sd.pos) {
                             throw new IOException(sm.getString("endpoint.sendfile.tooMuchData"));
                         }
                     }
                 }
+                // 如果已经写完文件，并且写入缓存中没有数据，则发送完成
                 if (sd.length <= 0 && sc.getOutboundRemaining()<=0) {
                     if (log.isTraceEnabled()) {
                         log.trace("Send file complete for: " + sd.fileName);
                     }
+                    // 清除文件，并关闭文件通道
                     socketWrapper.setSendfileData(null);
                     try {
                         sd.fchannel.close();
@@ -895,16 +965,21 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                         }
                         }
                     }
+                    // 文件发送成功
                     return SendfileState.DONE;
                 } else {
+                    // 还没有写完，等待下次事件进行处理
                     if (log.isTraceEnabled()) {
                         log.trace("OP_WRITE for sendfile: " + sd.fileName);
                     }
                     if (calledByProcessor) {
+                        // 添加写事件(由Processor处理）
                         add(socketWrapper, SelectionKey.OP_WRITE);
                     } else {
+                        // 注册写事件
                         reg(sk, socketWrapper, SelectionKey.OP_WRITE);
                     }
+                    // 文件发送暂停，下次继续发送
                     return SendfileState.PENDING;
                 }
             } catch (IOException e) {
@@ -912,12 +987,14 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     log.debug(sm.getString("endpoint.sendfile.error"), e);
                 }
                 if (!calledByProcessor && sc != null) {
+                    // 取消事件
                     poller.cancelledKey(sk, socketWrapper);
                 }
                 return SendfileState.ERROR;
             } catch (Throwable t) {
                 log.error(sm.getString("endpoint.sendfile.error"), t);
                 if (!calledByProcessor && sc != null) {
+                    // 取消事件
                     poller.cancelledKey(sk, socketWrapper);
                 }
                 return SendfileState.ERROR;
@@ -954,11 +1031,14 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     try {
                         if (socketWrapper == null) {
                             // We don't support any keys without attachments
+                            // 取消
                             cancelledKey(key, null);
                         } else if (close) {
+                            // 设置事件为0，清除关注
                             key.interestOps(0);
                             // Avoid duplicate stop calls
                             socketWrapper.interestOps(0);
+                            // 取消
                             cancelledKey(key, socketWrapper);
                         } else if (socketWrapper.interestOpsHas(SelectionKey.OP_READ) ||
                                   socketWrapper.interestOpsHas(SelectionKey.OP_WRITE)) {
@@ -968,6 +1048,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                             if (socketWrapper.interestOpsHas(SelectionKey.OP_READ)) {
                                 long delta = now - socketWrapper.getLastRead();
                                 long timeout = socketWrapper.getReadTimeout();
+                                // 读取超时
                                 if (timeout > 0 && delta > timeout) {
                                     readTimeout = true;
                                 }
@@ -981,19 +1062,24 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                                 }
                             }
                             if (readTimeout || writeTimeout) {
+                                // 读或写超时，清除关注事件
                                 key.interestOps(0);
                                 // Avoid duplicate timeout calls
                                 socketWrapper.interestOps(0);
+                                // 设置超时错误，这里不处理，上层处理
                                 socketWrapper.setError(new SocketTimeoutException());
                                 if (readTimeout && socketWrapper.readOperation != null) {
                                     if (!socketWrapper.readOperation.process()) {
+                                        // 读超时，并且读操作失败，取消
                                         cancelledKey(key, socketWrapper);
                                     }
                                 } else if (writeTimeout && socketWrapper.writeOperation != null) {
                                     if (!socketWrapper.writeOperation.process()) {
+                                        // 写超时，并且读操作失败，取消
                                         cancelledKey(key, socketWrapper);
                                     }
                                 } else if (!processSocket(socketWrapper, SocketEvent.ERROR, true)) {
+                                    // 处理错误事件失败
                                     cancelledKey(key, socketWrapper);
                                 }
                             }
@@ -1065,10 +1151,12 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
         public boolean isReadyForRead() throws IOException {
             socketBufferHandler.configureReadBufferForRead();
 
+            // 还有未读的
             if (socketBufferHandler.getReadBuffer().remaining() > 0) {
                 return true;
             }
 
+            // 从socket中读取到缓存
             fillReadBuffer(false);
 
             boolean isReady = socketBufferHandler.getReadBuffer().position() > 0;
@@ -1078,6 +1166,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
         @Override
         public int read(boolean block, byte[] b, int off, int len) throws IOException {
+            // 填充从读缓存拷贝到数组中中
             int nRead = populateReadBuffer(b, off, len);
             if (nRead > 0) {
                 return nRead;
@@ -1092,6 +1181,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
             // Fill the read buffer as best we can.
             nRead = fillReadBuffer(block);
+            // 更新读取时间
             updateLastRead();
 
             // Fill as much of the remaining byte array as possible with the
@@ -1099,6 +1189,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
             if (nRead > 0) {
                 socketBufferHandler.configureReadBufferForRead();
                 nRead = Math.min(nRead, len);
+                // 填充从读缓存拷贝到数组中中
                 socketBufferHandler.getReadBuffer().get(b, off, nRead);
             }
             return nRead;
@@ -1107,6 +1198,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
         @Override
         public int read(boolean block, ByteBuffer to) throws IOException {
+            // 填充从读缓存拷贝到数组中中
             int nRead = populateReadBuffer(to);
             if (nRead > 0) {
                 return nRead;
@@ -1122,11 +1214,13 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
             // The socket read buffer capacity is socket.appReadBufSize
             int limit = socketBufferHandler.getReadBuffer().capacity();
             if (to.remaining() >= limit) {
+                // 空间充足
                 to.limit(to.position() + limit);
                 nRead = fillReadBuffer(block, to);
                 if (log.isTraceEnabled()) {
                     log.trace("Socket: [" + this + "], Read direct from socket: [" + nRead + "]");
                 }
+                // 更新读取时间
                 updateLastRead();
             } else {
                 // Fill the read buffer as best we can.
@@ -1134,11 +1228,13 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 if (log.isTraceEnabled()) {
                     log.trace("Socket: [" + this + "], Read into buffer: [" + nRead + "]");
                 }
+                // 更新读取时间
                 updateLastRead();
 
                 // Fill as much of the remaining byte array as possible with the
                 // data that was just read
                 if (nRead > 0) {
+                    // 填充从读缓存拷贝到数组中中
                     nRead = populateReadBuffer(to);
                 }
             }
@@ -1152,11 +1248,14 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 log.trace("Calling [" + getEndpoint() + "].closeSocket([" + this + "])");
             }
             try {
+                // 移除连接
                 getEndpoint().connections.remove(getSocket().getIOChannel());
+                // 关闭nioChannel
                 if (getSocket().isOpen()) {
                     getSocket().close(true);
                 }
                 if (getEndpoint().running) {
+                    // 将nioChannel加入到NioChannels中，用于下次重复使用
                     if (nioChannels == null || !nioChannels.push(getSocket())) {
                         getSocket().free();
                     }
@@ -1167,12 +1266,14 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     log.error(sm.getString("endpoint.debug.channelCloseFail"), e);
                 }
             } finally {
+                // 清除缓存
                 socketBufferHandler = SocketBufferHandler.EMPTY;
                 nonBlockingWriteBuffer.clear();
                 reset(NioChannel.CLOSED_NIO_CHANNEL);
             }
             try {
                 SendfileData data = getSendfileData();
+                // 关闭文件通道
                 if (data != null && data.fchannel != null && data.fchannel.isOpen()) {
                     data.fchannel.close();
                 }
@@ -1192,38 +1293,48 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
         private int fillReadBuffer(boolean block, ByteBuffer buffer) throws IOException {
             int n = 0;
+            // 检测socket是否已关闭
             if (getSocket() == NioChannel.CLOSED_NIO_CHANNEL) {
                 throw new ClosedChannelException();
             }
-            if (block) {
+            if (block) { //阻塞
+                // 读取超时
                 long timeout = getReadTimeout();
                 long startNanos = 0;
                 do {
+                    // 空转
                     if (startNanos > 0) {
                         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                         if (elapsedMillis == 0) {
                             elapsedMillis = 1;
                         }
                         timeout -= elapsedMillis;
+                        // 超时了
                         if (timeout <= 0) {
                             throw new SocketTimeoutException();
                         }
                     }
                     synchronized (readLock) {
+                        // 读取数据
                         n = getSocket().read(buffer);
                         if (n == -1) {
+                            // 关闭了
                             throw new EOFException();
-                        } else if (n == 0) {
+                        } else if (n == 0) { // 没有数据
                             // Ensure a spurious wake-up doesn't trigger a duplicate registration
+                            // 读取阻塞
                             if (!readBlocking) {
                                 readBlocking = true;
+                                // 注册读事件到Selector上
                                 registerReadInterest();
                             }
                             try {
+                                // 超时等待
                                 if (timeout > 0) {
                                     startNanos = System.nanoTime();
                                     readLock.wait(timeout);
                                 } else {
+                                    // 无限等待
                                     readLock.wait();
                                 }
                             } catch (InterruptedException e) {
@@ -1233,7 +1344,9 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     }
                 } while (n == 0); // TLS needs to loop as reading zero application bytes is possible
             } else {
+                // 非阻塞
                 n = getSocket().read(buffer);
+                // 关闭了
                 if (n == -1) {
                     throw new EOFException();
                 }
@@ -1244,18 +1357,22 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
 
         @Override
         protected boolean flushNonBlocking() throws IOException {
+            // 存在数据需要写入?
             boolean dataLeft = socketOrNetworkBufferHasDataLeft();
 
             // Write to the socket, if there is anything to write
             if (dataLeft) {
+                // 写入数据
                 doWrite(false);
                 dataLeft = socketOrNetworkBufferHasDataLeft();
             }
 
             if (!dataLeft && !nonBlockingWriteBuffer.isEmpty()) {
+                // 多余缓冲需要写入
                 dataLeft = nonBlockingWriteBuffer.write(this, false);
 
                 if (!dataLeft && socketOrNetworkBufferHasDataLeft()) {
+                    // 写入数据
                     doWrite(false);
                     dataLeft = socketOrNetworkBufferHasDataLeft();
                 }
@@ -1308,6 +1425,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                 long timeout = getWriteTimeout();
                 long startNanos = 0;
                 do {
+                    // 空转
                     if (startNanos > 0) {
                         long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
                         if (elapsedMillis == 0) {
@@ -1320,22 +1438,28 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                         }
                     }
                     synchronized (writeLock) {
+                        // 写数据
                         n = getSocket().write(buffer);
                         // n == 0 could be an incomplete write but it could also
                         // indicate that a previous incomplete write of the
                         // outbound buffer (for TLS) has now completed. Only
                         // block if there is still data to write.
                         if (n == 0 && (buffer.hasRemaining() || getSocket().getOutboundRemaining() > 0)) {
+                            // 上次数据未完成写入
                             // Ensure a spurious wake-up doesn't trigger a duplicate registration
                             if (!writeBlocking) {
+                                // 阻塞写入
                                 writeBlocking = true;
+                                // 注册事件，等待下次处理
                                 registerWriteInterest();
                             }
                             try {
+                                // 超时等待
                                 if (timeout > 0) {
                                     startNanos = System.nanoTime();
                                     writeLock.wait(timeout);
                                 } else {
+                                    // 无限等待
                                     writeLock.wait();
                                 }
                             } catch (InterruptedException e) {
@@ -1343,20 +1467,22 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                             }
                         } else if (startNanos > 0) {
                             // If something was written, reset timeout
+                            // 超时时间
                             timeout = getWriteTimeout();
                             startNanos = 0;
                         }
                     }
-                } while (buffer.hasRemaining() || getSocket().getOutboundRemaining() > 0);
+                } while (buffer.hasRemaining() || getSocket().getOutboundRemaining() > 0); // 数据未完成写入
             } else {
                 do {
                     n = getSocket().write(buffer);
-                } while (n > 0 && buffer.hasRemaining());
+                } while (n > 0 && buffer.hasRemaining()); // 写入成功并且还有数据要写入
                 // If there is data left in the buffer the socket will be registered for
                 // write further up the stack. This is to ensure the socket is only
                 // registered for write once as both container and user code can trigger
                 // write registration.
             }
+            // 更新最后写入时间
             updateLastWrite();
         }
 
@@ -1389,10 +1515,12 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
         public SendfileState processSendfile(SendfileDataBase sendfileData) {
             setSendfileData((SendfileData) sendfileData);
             SelectionKey key = getSocket().getIOChannel().keyFor(getPoller().getSelector());
+            // 查找时间
             if (key == null) {
                 return SendfileState.ERROR;
             } else {
                 // Might as well do the first write on this thread
+                // 处理
                 return getPoller().processSendfile(key, this, true);
             }
         }
@@ -1652,7 +1780,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
             try {
                 int handshake = -1;
                 try {
-                    if (socketWrapper.getSocket().isHandshakeComplete()) {
+                    if (socketWrapper.getSocket().isHandshakeComplete()) { // 握手完成
                         // No TLS handshaking required. Let the handler
                         // process this socket / event combination.
                         handshake = 0;
@@ -1660,8 +1788,10 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                             event == SocketEvent.ERROR) {
                         // Unable to complete the TLS handshake. Treat it as
                         // if the handshake failed.
+                        // 握手未完成，当成握手失败
                         handshake = -1;
                     } else {
+                        // 握手
                         handshake = socketWrapper.getSocket().handshake(event == SocketEvent.OPEN_READ, event == SocketEvent.OPEN_WRITE);
                         // The handshake process reads/writes from/to the
                         // socket. status may therefore be OPEN_WRITE once
@@ -1670,6 +1800,7 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                         // must always be OPEN_READ after it completes. It
                         // is OK to always set this as it is only used if
                         // the handshake completes.
+                        // 握手完成后，将状态设置为OPEN_READ
                         event = SocketEvent.OPEN_READ;
                     }
                 } catch (IOException x) {
@@ -1682,25 +1813,33 @@ public class NioEndpoint extends AbstractJsseEndpoint<NioChannel,SocketChannel> 
                     handshake = -1;
                 }
                 if (handshake == 0) {
+                    // 握手成功
                     SocketState state = SocketState.OPEN;
                     // Process the request from this socket
                     if (event == null) {
+                        // 处理
                         state = getHandler().process(socketWrapper, SocketEvent.OPEN_READ);
                     } else {
                         state = getHandler().process(socketWrapper, event);
                     }
                     if (state == SocketState.CLOSED) {
+                        // 取消监听
                         poller.cancelledKey(getSelectionKey(), socketWrapper);
                     }
                 } else if (handshake == -1 ) {
+                    // 处理失败
                     getHandler().process(socketWrapper, SocketEvent.CONNECT_FAIL);
+                    // 取消监听
                     poller.cancelledKey(getSelectionKey(), socketWrapper);
                 } else if (handshake == SelectionKey.OP_READ){
+                    // 注册读监听
                     socketWrapper.registerReadInterest();
                 } else if (handshake == SelectionKey.OP_WRITE){
+                    // 注册写监听
                     socketWrapper.registerWriteInterest();
                 }
             } catch (CancelledKeyException cx) {
+                // 取消监听
                 poller.cancelledKey(getSelectionKey(), socketWrapper);
             } catch (VirtualMachineError vme) {
                 ExceptionUtils.handleThrowable(vme);

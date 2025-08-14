@@ -87,6 +87,15 @@ public class Acceptor<U> implements Runnable {
                 // < 1ms       - tight loop
                 // 1ms to 10ms - 1ms sleep
                 // > 10ms      - 10ms sleep
+
+                // 如果端点处于暂停状态，则循环。
+                // 这里可能存在两种情况。
+                // 第一种情况是 Tomcat 正在关闭。在这种情况下 —— 尤其是对于单元测试 —— 我们希望尽快退出这个循环。
+                // 第二种情况是连接器真正处于暂停状态。在这种情况下，我们希望避免 CPU 的过度使用。
+                // 因此，我们先从密集循环开始，但如果没有快速过渡到停止状态，就会引入休眠机制。
+                // <1 毫秒 —— 密集循环
+                // 1 毫秒到 10 毫秒 —— 休眠 1 毫秒
+                // 10 毫秒 —— 休眠 10 毫秒
                 while (endpoint.isPaused() && !stopCalled) {
                     if (state != AcceptorState.PAUSED) {
                         pauseStart = System.nanoTime();
@@ -114,10 +123,13 @@ public class Acceptor<U> implements Runnable {
 
                 try {
                     //if we have reached max connections, wait
+                    // 如果达到了最大链接，就进入等待；否则连接数减一
                     endpoint.countUpOrAwaitConnection();
 
                     // Endpoint might have been paused while waiting for latch
                     // If that is the case, don't accept new connections
+                    // 端点可能在等待 latch 时处于暂停状态
+                    // 如果这样，则不要接受新的连接；在下一个循环开始时，进入等待
                     if (endpoint.isPaused()) {
                         continue;
                     }
@@ -129,9 +141,11 @@ public class Acceptor<U> implements Runnable {
                         socket = endpoint.serverSocketAccept();
                     } catch (Exception ioe) {
                         // We didn't get a socket
+                        // 没有获取到 socket，连接数加一
                         endpoint.countDownConnection();
                         if (endpoint.isRunning()) {
                             // Introduce delay if necessary
+                            // 获取连接失败，但是端点处于运行中，如果必要的话，引入延迟
                             errorDelay = handleExceptionWithDelay(errorDelay);
                             // re-throw
                             throw ioe;
@@ -146,10 +160,13 @@ public class Acceptor<U> implements Runnable {
                     if (!stopCalled && !endpoint.isPaused()) {
                         // setSocketOptions() will hand the socket off to
                         // an appropriate processor if successful
+                        // 设置连接参数，成功就交给一个合适的处理器处理（在这里交给了Processor进行处理）
                         if (!endpoint.setSocketOptions(socket)) {
+                            // 设置连接参数，就关闭这个 socket（在端点里面会进行连接计数恢复）
                             endpoint.closeSocket(socket);
                         }
                     } else {
+                        // 如果关闭了连接，或者端点被暂停，那么就销毁这个 socket（在端点里面会进行连接计数恢复）
                         endpoint.destroySocket(socket);
                     }
                 } catch (Throwable t) {
@@ -221,6 +238,7 @@ public class Acceptor<U> implements Runnable {
      * amounts of logging. For example, this can happen if the ulimit for open
      * files is reached.
      *
+     * <p>处理需要延迟的异常情况，以防止线程进入密集循环（这种循环会消耗 CPU，还可能触发大量日志记录）。例如，当达到打开文件的 ulimit 限制时，就可能出现这种情况。
      * @param currentErrorDelay The current delay being applied on failure
      * @return  The delay to apply on the next failure
      */

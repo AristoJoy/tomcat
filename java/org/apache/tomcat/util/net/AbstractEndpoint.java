@@ -1437,6 +1437,7 @@ public abstract class AbstractEndpoint<S,U> {
         if (running && !paused) {
             paused = true;
             releaseConnectionLatch();
+            // todo-zh
             unlockAccept();
             getHandler().pause();
         }
